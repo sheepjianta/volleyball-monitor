@@ -4,8 +4,7 @@ import json, os, random, re, smtplib, sys, time, urllib.request
 from email.message import EmailMessage
 from html.parser import HTMLParser
 
-# The gym tabs differ by filter_id; check them all and keep only the session you want.
-URLS = [f"https://www.nyurban.com/?page_id=400&filter_id={i}&gametypeid=1" for i in range(1, 9)]
+URL = os.environ.get("PAGE_URL") or "https://www.nyurban.com/?page_id=400&filter_id=1&gametypeid=1"
 EMAIL = os.environ.get("EMAIL", "")
 PASSWORD = os.environ.get("EMAIL_APP_PASSWORD", "")
 STATE = "state.json"
@@ -47,7 +46,7 @@ def notify(title, body):
     if not (EMAIL and PASSWORD): raise RuntimeError("Set EMAIL and EMAIL_APP_PASSWORD")
     msg = EmailMessage()
     msg["Subject"], msg["From"], msg["To"] = title, EMAIL, EMAIL
-    msg.set_content(f"{body}\n\nSign up: {URLS[0].split('&filter_id')[0]}&filter_id=1&gametypeid=1")
+    msg.set_content(f"{body}\n\nSign up (click the Brandeis / Sunday tab): {URL}")
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as server:
         server.login(EMAIL, PASSWORD)
         server.send_message(msg)
@@ -57,15 +56,30 @@ def wanted(key):
     return (date.startswith("sun") and "brandeis" in gym and "intermediate" in level
             and bool(re.search(r"court 1\b", level)) and bool(re.match(r"4(:00)? ?p", when)))
 
+def load_tab():
+    """Open the page in a headless browser and click the Brandeis / Sunday tab."""
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            page = browser.new_page()
+            page.goto(URL, timeout=60000)
+            page.get_by_text(re.compile(r"Brandeis\W*Sunday", re.I)).first.click(timeout=30000)
+            page.wait_for_timeout(8000)  # give the tab time to load
+            return page.content(), page.inner_text("body")
+        finally:
+            browser.close()
+
 def check():
-    slots, seen = {}, set()
-    for url in URLS:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (personal availability check)"})
-        with urllib.request.urlopen(req, timeout=30) as r:
-            found = parse(r.read().decode("utf-8", "replace"))
-        seen.update(k for k in found if k.startswith("Sun") and "brandeis" in k.lower())
-        slots.update({k: v for k, v in found.items() if wanted(k)})
-    if not slots: raise RuntimeError(f"No matching session. Brandeis Sunday rows seen: {sorted(seen) or 'none'}")
+    html, visible = load_tab()
+    found = parse(html)
+    sunday = {k: v for k, v in found.items() if k.startswith("Sun") and "brandeis" in k.lower()}
+    slots = {k: v for k, v in sunday.items() if wanted(k)}
+    # "No open session" is normal before release. Anything else unexpected is an error.
+    if not sunday and "NO OPEN SESSION" not in visible.upper():
+        raise RuntimeError(f"Brandeis / Sunday tab did not load. Rows seen: {list(found)[:4]}")
+    if sunday and not slots:
+        print("Brandeis Sunday rows, none matched:", list(sunday))
     first = not os.path.exists(STATE)
     old = {} if first else json.load(open(STATE))
     new = [f"{k}: {v}" for k, v in slots.items() if is_open(v) and not is_open(old.get(k, ""))]
